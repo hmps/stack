@@ -13,7 +13,7 @@ import pkg from "../package.json" with { type: "json" };
 import { BranchError, DirtyWorktreeError, ExecError, MergeBaseError } from "./domain/model.ts";
 import { renderStatus } from "./format.ts";
 import * as Proc from "./platform/proc.ts";
-import { StackConfig, trunks } from "./services/Config.ts";
+import { detectDefaultBranch, resolveTrunks, StackConfig } from "./services/Config.ts";
 import * as Git from "./services/Git.ts";
 import * as GitHub from "./services/GitHub.ts";
 import * as Progress from "./services/Progress.ts";
@@ -320,11 +320,13 @@ const live = (() => {
       const dir = yield* proc.exec(root, "git", ["rev-parse", "--git-common-dir"]);
       const git = path.isAbsolute(dir) ? dir : path.join(root, dir);
 
+      const detected = yield* detectDefaultBranch((args) => proc.exec(root, "git", args));
+
       return StackConfig.layer({
         root,
         store: path.join(git, "stack", "state.json"),
         journal: path.join(git, "stack", "undo.json"),
-        trunks,
+        trunks: resolveTrunks(detected),
       });
     }),
   ).pipe(Layer.provideMerge(proc));

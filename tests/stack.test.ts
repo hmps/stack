@@ -15,11 +15,13 @@ import {
   stackLink,
   stackState,
   StackState,
+  undoEntry,
+  undoState,
 } from "../src/domain/model.ts";
 import { renderStatus } from "../src/format.ts";
 import * as Proc from "../src/platform/proc.ts";
 import * as StackGraph from "../src/stackGraph.ts";
-import { StackConfig } from "../src/services/Config.ts";
+import { detectDefaultBranch, resolveTrunks, StackConfig } from "../src/services/Config.ts";
 import * as Git from "../src/services/Git.ts";
 import * as GitHub from "../src/services/GitHub.ts";
 import * as Progress from "../src/services/Progress.ts";
@@ -109,11 +111,17 @@ const stackTestLayer = (opts: {
   readonly state?: StackState;
   readonly service?: Partial<Git.Interface & GitHub.Interface>;
   readonly progress?: Array<Progress.ProgressEvent>;
+  readonly trunks?: ReadonlyArray<string>;
 }) => {
   const pulls = opts.pulls ?? [];
+  const cfgLayer = opts.trunks
+    ? StackConfig.layer({ root: "/tmp/stack", trunks: opts.trunks }).pipe(
+        Layer.provide(NodeServices.layer),
+      )
+    : cfg;
   return Stack.layer.pipe(
     Layer.provideMerge(opts.progress ? Progress.memory(opts.progress) : Progress.noop),
-    Layer.provideMerge(cfg),
+    Layer.provideMerge(cfgLayer),
     Layer.provideMerge(
       gitAndGithub({
         refs: () => Effect.succeed(opts.refs),
@@ -1083,6 +1091,57 @@ const makeSyncNovel = () => {
   };
 };
 
+describe("Config", () => {
+  const fail = (args: ReadonlyArray<string>) => Effect.fail(new ExecError("git", args, 1, "no"));
+
+  it.effect("detectDefaultBranch reads origin/HEAD via symbolic-ref", () =>
+    Effect.gen(function* () {
+      const detected = yield* detectDefaultBranch((args) =>
+        args[0] === "symbolic-ref" ? Effect.succeed("origin/trunk") : fail(args),
+      );
+      expect(detected).toBe("trunk");
+    }),
+  );
+
+  it.effect("detectDefaultBranch honors the stack.trunk config override over origin/HEAD", () =>
+    Effect.gen(function* () {
+      const detected = yield* detectDefaultBranch((args) =>
+        args[0] === "config" && args[2] === "stack.trunk"
+          ? Effect.succeed("integration")
+          : args[0] === "symbolic-ref"
+            ? Effect.succeed("origin/main")
+            : fail(args),
+      );
+      expect(detected).toBe("integration");
+    }),
+  );
+
+  it.effect("detectDefaultBranch falls back to the first existing local trunk", () =>
+    Effect.gen(function* () {
+      const detected = yield* detectDefaultBranch((args) =>
+        args[0] === "rev-parse" && args[1] === "--verify" && args[3] === "refs/heads/master"
+          ? Effect.succeed("master-sha")
+          : fail(args),
+      );
+      expect(detected).toBe("master");
+    }),
+  );
+
+  it.effect("detectDefaultBranch defaults to main when nothing resolves", () =>
+    Effect.gen(function* () {
+      const detected = yield* detectDefaultBranch((args) => fail(args));
+      expect(detected).toBe("main");
+    }),
+  );
+
+  it("resolveTrunks puts the detected branch first and dedupes the rest", () => {
+    expect(resolveTrunks("trunk")).toEqual(["trunk", "main", "master", "dev"]);
+    expect(resolveTrunks("main")).toEqual(["main", "master", "dev"]);
+    expect(resolveTrunks("master")).toEqual(["master", "main", "dev"]);
+    expect(resolveTrunks("dev")).toEqual(["dev", "main", "master"]);
+  });
+});
+
 describe("StackGraph", () => {
   it("builds status nodes from explicit and inferred parents", () => {
     const graph = StackGraph.make({
@@ -1781,6 +1840,110 @@ describe("Stack", () => {
       expect(items).toContain("ok undo journal: none");
     }).pipe(Effect.provide(make())),
   );
+
+  it.effect("doctor checks only the detected primary trunk for local existence", () =>
+    Effect.gen(function* () {
+      const stack = yield* Stack;
+      const items = yield* stack.doctor();
+
+      expect(items).toContain("ok trunk branch: main");
+      expect(items.some((item) => item.startsWith("warn missing local trunk branch"))).toBe(false);
+    }).pipe(
+      Effect.provide(
+        stackTestLayer({
+          trunks: ["main", "master", "dev"],
+          current: "feature",
+          refs: [ref("main", "main-1"), ref("feature", "feature-1")],
+        }),
+      ),
+    ),
+  );
+
+  it.effect("status roots the tree at the detected primary trunk", () =>
+    Effect.gen(function* () {
+      const stack = yield* Stack;
+      const report = yield* stack.status();
+      const tree = StackGraph.treeFromStatus(report);
+      expect(tree.trunk).toBe("main");
+      expect(renderStatus(report)).toContain("main");
+    }).pipe(
+      Effect.provide(
+        stackTestLayer({
+          trunks: ["main"],
+          current: "feature",
+          refs: [ref("main", "main-1"), ref("feature", "feature-1")],
+          pulls: [pr(1, "feature", "main")],
+          bases: bases(["feature", "main", "main-1"]),
+          state: stackState([
+            stackLink({ branch: "feature", parent: "main", anchor: "main-1", pr: 1 }),
+          ]),
+        }),
+      ),
+    ),
+  );
+
+  it.effect("land switches to the stack's root trunk, not the primary trunk", () => {
+    const seen: Array<string> = [];
+    // "main" is the primary trunk, but this stack is rooted on "dev": the switch
+    // must follow the stack, not cfg.trunks[0].
+    const layer = stackTestLayer({
+      trunks: ["main", "dev"],
+      current: "feature",
+      refs: [ref("main", "main-1"), ref("dev", "dev-1"), ref("feature", "feature-1")],
+      pulls: [pr(1, "feature", "dev")],
+      bases: bases(["feature", "dev", "dev-1"]),
+      state: stackState([stackLink({ branch: "feature", parent: "dev", anchor: "dev-1", pr: 1 })]),
+      service: {
+        switch: (branch) => Effect.sync(() => void seen.push(`switch ${branch}`)),
+      },
+    });
+
+    return Effect.gen(function* () {
+      const stack = yield* Stack;
+      const items = yield* stack.land("feature", { apply: true });
+      expect(items).toContain("switch to dev");
+      expect(seen).toContain("switch dev");
+      expect(seen).not.toContain("switch main");
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("undo switches to the current stack's root trunk, not the primary trunk", () => {
+    const seen: Array<string> = [];
+    // Primary trunk is "main", but the restored stack is rooted on "dev".
+    const journal = undoState(
+      "2026-01-01T00:00:00Z",
+      stackState([stackLink({ branch: "feature", parent: "dev", anchor: "dev-1", pr: 1 })]),
+      [
+        undoEntry({
+          branch: "feature",
+          backup: "backup/feature",
+          pr: null,
+          base: null,
+          created: null,
+        }),
+      ],
+      ["rebase feature onto dev"],
+    );
+    const layer = stackTestLayer({
+      trunks: ["main", "dev"],
+      current: "feature",
+      refs: [ref("main", "main-1"), ref("dev", "dev-1"), ref("feature", "feature-1")],
+      service: {
+        switch: (branch) => Effect.sync(() => void seen.push(`switch ${branch}`)),
+        restore: (branch, name) => Effect.sync(() => void seen.push(`restore ${branch} ${name}`)),
+      },
+    });
+
+    return Effect.gen(function* () {
+      const store = yield* Store;
+      yield* store.writeUndo(journal);
+      const stack = yield* Stack;
+      const items = yield* stack.undo(true);
+      expect(items).toContain("switch to dev");
+      expect(seen).toContain("switch dev");
+      expect(seen).not.toContain("switch main");
+    }).pipe(Effect.provide(layer));
+  });
 
   it.effect("sync fixes a missing parent and recreates the child pr", () => {
     const test = makeSync();

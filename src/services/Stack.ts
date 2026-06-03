@@ -1212,12 +1212,17 @@ ${note}`;
               onSuccess: (refs) => ({ ok: true as const, refs }),
             }),
           );
+          // Only the primary trunk (the repo default / status root) is expected
+          // to exist locally; the other recognized names are fallbacks, not
+          // requirements, so checking them would warn spuriously.
           const trunks = refs.ok
-            ? cfg.trunks.map((trunk) =>
-                refs.refs.some((ref) => ref.name === trunk)
-                  ? `ok trunk branch: ${trunk}`
-                  : `warn missing local trunk branch: ${trunk}`,
-              )
+            ? cfg.trunks
+                .slice(0, 1)
+                .map((trunk) =>
+                  refs.refs.some((ref) => ref.name === trunk)
+                    ? `ok trunk branch: ${trunk}`
+                    : `warn missing local trunk branch: ${trunk}`,
+                )
             : [`fail branch refs: ${describe(refs.err)}`];
           const pulls = yield* github.pulls().pipe(
             Effect.match({
@@ -1360,7 +1365,10 @@ ${note}`;
               return yield* Effect.fail(new StackOperationError(`no open PR found for ${target}`));
             }
 
-            const root = cfg.trunks[0] ?? branchName("dev");
+            // Switch to the trunk this stack is actually rooted on (guaranteed a
+            // trunk by the check above), not the repo's primary trunk, so repos
+            // with several trunks land on the right branch.
+            const root = link.parent;
             const stamp = yield* timestamp();
             const name = `backup/landed-${stamp}-${target}`;
             const hasLocalTarget = refs.some((item) => item.name === target);
@@ -1539,7 +1547,24 @@ ${note}`;
 
           const mode = apply ? "" : "would ";
           const actions: Array<string> = [];
-          const trunk = cfg.trunks[0] ?? branchName("dev");
+          // Park on the trunk the current branch's stack is rooted on, walking the
+          // restored state up to a known trunk; fall back to the primary trunk.
+          const trunkSet = new Set(cfg.trunks.map(String));
+          const parentOf = new Map(
+            run.state.links.map((link) => [String(link.branch), String(link.parent)]),
+          );
+          const rootTrunk = (() => {
+            const seen = new Set<string>();
+            let name = current;
+            while (parentOf.has(name) && !seen.has(name)) {
+              seen.add(name);
+              const parent = parentOf.get(name)!;
+              if (trunkSet.has(parent)) return parent;
+              name = parent;
+            }
+            return String(cfg.trunks[0] ?? "dev");
+          })();
+          const trunk = branchName(rootTrunk);
           const restore = new Set(
             run.entries.flatMap((item) => (item.backup ? [String(item.branch)] : [])),
           );
