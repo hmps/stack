@@ -138,3 +138,9 @@ independent stacks and summarize any failures at the end.
 If a descendant replay conflicts, `stack` aborts the failed cherry-pick, restores
 your starting branch, keeps backups and an undo journal, and prints the branch to
 repair manually before rerunning `stack sync`.
+
+The trunk at the top of the stack is your repository's default branch, detected
+from `origin/HEAD` (the examples above use `dev`, but `main`, `master`, or any
+other default work the same way). No configuration is required. To pin it
+explicitly — for a custom default, a stale `origin/HEAD`, or a repo with several
+long-lived branches — set `git config stack.trunk <branch>`.
